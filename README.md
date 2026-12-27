@@ -1,0 +1,32 @@
+# LINE → freee レシート入力ボット
+
+LINE公式アカウントにレシート写真を送ると、内容を読み取り、
+「1：個人 / 2：法人」を確認してから、該当する freee アカウントに
+経費（取引＋領収書添付）を登録するボット。
+
+## ファイル
+- `server.py` — LINE Webhook サーバー（標準ライブラリのみ）
+- `extract.py` — レシート読み取り（Anthropic / OpenAI Vision、なければ tesseract）
+- `freee_client.py` — freee 会計 API クライアント
+- `freee_auth.py` — freee OAuth 認可（アカウントごとに1回）
+- `tokens.json` — freee リフレッシュトークン（自動生成・秘匿）
+- `data/` — 受信画像と会話状態
+
+## 必要な環境変数
+- `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`
+- `FREEE_CLIENT_ID`, `FREEE_CLIENT_SECRET`
+- `ANTHROPIC_API_KEY` または `OPENAI_API_KEY`（読み取り用、任意）
+- `FREEE_DEFAULT_ACCOUNT_NAME`（任意、既定: 消耗品費）
+
+## セットアップ手順
+1. LINE Developers で Messaging API チャネルを作成し、
+   チャネルシークレットとアクセストークンを発行
+2. freee 開発者ポータルでアプリを作成し、クライアントID/シークレットを取得
+3. `python3 freee_auth.py personal` → 表示URLを個人アカウントで認可 →
+   `python3 freee_auth.py personal <code>`。`corporate` も同様に実施
+4. サーバーを起動し、公開HTTPSの /webhook を LINE の Webhook URL に設定
+
+## 起動
+```
+python3 server.py   # PORT 環境変数、既定 8080
+```

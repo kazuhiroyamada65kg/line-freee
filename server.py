@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""LINE -> freee receipt entry bot.
+
+Flow:
+  1. User sends a receipt photo to the LINE official account.
+  2. Bot downloads the image, extracts date/amount/partner/description.
+  3. Bot replies with the extraction summary and asks: 1 = personal, 2 = corporate.
+  4. User replies 1 or 2.
+  5. Bot uploads the receipt to that freee account's file box and creates an
+     expense deal with the receipt attached, then replies with the result.
+
+Stdlib only. Configuration via environment variables (see README.md).
+State is kept in data/state.json; images in data/receipts/.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sys
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+
+
+def _load_dotenv() -> None:
+    env_file = BASE / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+_load_dotenv()
+DATA = BASE / "data"
+RECEIPTS = DATA / "receipts"
+STATE_FILE = DATA / "state.json"
+TOKENS_FILE = BASE / "tokens.json"
+
+sys.path.insert(0, str(BASE))
+from extract import extract_receipt          # noqa: E402
+from freee_client import FreeeClient, FreeeError  # noqa: E402
+
+LINE_API = "https://api.line.me/v2/bot"
+LINE_DATA_API = "https://data.line.me/v2/bot"
+
+CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
+CHANNEL_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
+
+# account key -> label shown to the user
+ACCOUNTS = {"1": "personal", "2": "corporate"}
+LABELS = {"personal": "個人", "corporate": "法人"}
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {}
+
+
+def save_state(state: dict) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+
+
+def line_headers() -> dict:
+    return {"Authorization": f"Bearer {CHANNEL_TOKEN}"}
+
+
+def line_reply(reply_token: str, text: str) -> None:
+    body = json.dumps({
+        "replyToken": reply_token,
+        "messages": [{"type": "text", "text": text[:4900]}],
+    }).encode()
+    req = urllib.request.Request(
+        f"{LINE_API}/message/reply", data=body, method="POST",
+        headers={**line_headers(), "Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=30)
+
+
+def line_push(user_id: str, text: str) -> None:
+    body = json.dumps({
+        "to": user_id,
+        "messages": [{"type": "text", "text": text[:4900]}],
+    }).encode()
+    req = urllib.request.Request(
+        f"{LINE_API}/message/push", data=body, method="POST",
+        headers={**line_headers(), "Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=30)
+
+
+def line_download(message_id: str) -> bytes:
+    req = urllib.request.Request(
+        f"{LINE_DATA_API}/message/{message_id}/content",
+        headers=line_headers())
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def verify_signature(body: bytes, signature: str) -> bool:
+    if not CHANNEL_SECRET:
+        return False
+    digest = hmac.new(CHANNEL_SECRET.encode(), body, hashlib.sha256).digest()
+    expected = base64.b64encode(digest).decode()
+    return hmac.compare_digest(expected, signature or "")
+
+
+def freee_client_for(account_key: str) -> FreeeClient:
+    tokens = json.loads(TOKENS_FILE.read_text()) if TOKENS_FILE.exists() else {}
+    entry = tokens.get(account_key)
+    if not entry or "refresh_token" not in entry:
+        raise FreeeError(f"freee account '{account_key}' is not authorized yet "
+                         f"(run freee_auth.py {account_key})")
+    return FreeeClient(
+        client_id=os.environ["FREEE_CLIENT_ID"],
+        client_secret=os.environ["FREEE_CLIENT_SECRET"],
+        refresh_token=entry["refresh_token"],
+        company_id=entry.get("company_id"),
+        tokens_file=TOKENS_FILE,
+        account_key=account_key,
+    )
+
+
+def handle_image(event: dict) -> None:
+    user_id = event["source"]["userId"]
+    message_id = event["message"]["id"]
+    reply_token = event["replyToken"]
+    image = line_download(message_id)
+    RECEIPTS.mkdir(parents=True, exist_ok=True)
+    path = RECEIPTS / f"{message_id}.jpg"
+    path.write_bytes(image)
+
+    info = extract_receipt(image)
+    state = load_state()
+    state[user_id] = {"image_path": str(path), "info": info}
+    save_state(state)
+
+    summary = (
+        "レシートを受け取りました。\n"
+        f"日付: {info.get('date') or '不明'}\n"
+        f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}\n"
+        f"支払先: {info.get('partner') or '不明'}\n"
+        f"内容: {info.get('description') or '不明'}\n\n"
+    )
+    if info.get("amount"):
+        summary += "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）"
+    else:
+        summary += "金額が読み取れませんでした。合計金額を数字で返信してください（例：1280）"
+    line_reply(reply_token, summary)
+
+
+def handle_text(event: dict) -> None:
+    user_id = event["source"]["userId"]
+    text = (event["message"].get("text") or "").strip()
+    reply_token = event["replyToken"]
+    state = load_state()
+    pending = state.get(user_id)
+
+    amount_text = text.replace("¥", "").replace("￥", "").replace(",", "").replace("円", "").strip()
+    if pending and not pending["info"].get("amount") and amount_text.isdigit() and int(amount_text) > 2:
+        pending["info"]["amount"] = int(amount_text)
+        state[user_id] = pending
+        save_state(state)
+        line_reply(reply_token,
+                   f"金額 ¥{int(amount_text):,} で受け付けました。\n"
+                   "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）")
+    elif text in ACCOUNTS and pending and not pending["info"].get("amount"):
+        line_reply(reply_token,
+                   "先に合計金額を数字で返信してください（例：1280）")
+    elif text in ACCOUNTS and pending:
+        account_key = ACCOUNTS[text]
+        label = LABELS[account_key]
+        info = pending["info"]
+        image_path = pending["image_path"]
+        try:
+            client = freee_client_for(account_key)
+            deal = client.register_expense(
+                info=info, image_path=image_path)
+            line_reply(
+                reply_token,
+                f"{label}のfreeeに登録しました。\n"
+                f"取引ID: {deal.get('id')}\n"
+                f"日付: {info.get('date') or '不明'} / "
+                f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}")
+        except FreeeError as e:
+            line_reply(reply_token, f"{label}のfreeeへの登録に失敗しました。\n{e}")
+            return
+        except Exception as e:  # noqa: BLE001
+            line_reply(reply_token, f"{label}のfreeeへの登録でエラーが発生しました。\n{e}")
+            return
+        state.pop(user_id, None)
+        save_state(state)
+    elif text in ACCOUNTS:
+        line_reply(reply_token, "先にレシートの写真を送ってください。")
+    else:
+        line_reply(reply_token,
+                   "レシートの写真を送ると、freeeへの入力をお手伝いします。")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        if self.path != "/webhook":
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        signature = self.headers.get("X-Line-Signature", "")
+        if not verify_signature(body, signature):
+            self.send_response(403)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.end_headers()
+        try:
+            payload = json.loads(body)
+            for event in payload.get("events", []):
+                if event.get("type") != "message":
+                    continue
+                msg_type = event["message"].get("type")
+                if msg_type == "image":
+                    handle_image(event)
+                elif msg_type == "text":
+                    handle_text(event)
+        except Exception as e:  # noqa: BLE001
+            print(f"webhook error: {e}", file=sys.stderr, flush=True)
+
+    def do_GET(self):  # noqa: N802
+        if self.path == "/health":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, fmt, *args):  # quiet
+        print(f"{self.address_string()} {fmt % args}", flush=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    DATA.mkdir(parents=True, exist_ok=True)
+    print(f"listening on :{port}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

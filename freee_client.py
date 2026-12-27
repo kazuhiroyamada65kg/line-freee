@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Minimal freee Accounting API client (stdlib only).
+
+- Refreshes the OAuth access token from the stored refresh token and
+  persists the rotated refresh token back to tokens.json.
+- register_expense(): uploads the receipt image to the file box
+  (POST /api/1/receipts), then creates an expense deal
+  (POST /api/1/deals) with the receipt attached.
+"""
+import json
+import mimetypes
+import os
+import urllib.parse
+import urllib.request
+import urllib.error
+import uuid
+from pathlib import Path
+
+API = "https://api.freee.co.jp"
+TOKEN_URL = "https://accounts.secure.freee.co.jp/public_api/token"
+DEFAULT_ACCOUNT_NAME = os.environ.get("FREEE_DEFAULT_ACCOUNT_NAME", "消耗品費")
+
+
+class FreeeError(Exception):
+    pass
+
+
+class FreeeClient:
+    def __init__(self, client_id, client_secret, refresh_token,
+                 company_id=None, tokens_file=None, account_key=None):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.refresh_token = refresh_token
+        self.company_id = company_id
+        self.tokens_file = Path(tokens_file) if tokens_file else None
+        self.account_key = account_key
+        self.access_token = None
+
+    # ---------- auth ----------
+    def _refresh(self):
+        body = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "refresh_token": self.refresh_token,
+            "redirect_uri": os.environ.get(
+                "FREEE_REDIRECT_URI", "http://localhost:8080/callback"),
+        }).encode()
+        req = urllib.request.Request(TOKEN_URL, data=body, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            raise FreeeError(f"token refresh failed: {e.code} {e.read().decode()[:300]}")
+        self.access_token = data["access_token"]
+        new_refresh = data.get("refresh_token")
+        if new_refresh and new_refresh != self.refresh_token:
+            self.refresh_token = new_refresh
+            self._persist_refresh_token(new_refresh)
+
+    def _persist_refresh_token(self, new_refresh):
+        if not (self.tokens_file and self.account_key):
+            return
+        tokens = {}
+        if self.tokens_file.exists():
+            tokens = json.loads(self.tokens_file.read_text())
+        tokens.setdefault(self.account_key, {})["refresh_token"] = new_refresh
+        self.tokens_file.write_text(
+            json.dumps(tokens, ensure_ascii=False, indent=2))
+
+    # ---------- http ----------
+    def _call(self, method, path, params=None, payload=None):
+        if not self.access_token:
+            self._refresh()
+        url = API + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(
+            url, data=data, method=method,
+            headers={"Authorization": f"Bearer {self.access_token}",
+                     "Content-Type": "application/json",
+                     "X-Api-Version": "2020-06-15"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise FreeeError(f"{method} {path}: {e.code} {e.read().decode()[:400]}")
+
+    def _upload(self, path, image_path, company_id):
+        boundary = "----freee" + uuid.uuid4().hex
+        filename = Path(image_path).name
+        mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
+        file_bytes = Path(image_path).read_bytes()
+        parts = []
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f"name=\"company_id\"\r\n\r\n{company_id}\r\n".encode())
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f"name=\"receipt\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n".encode() + file_bytes + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            API + path, data=body, method="POST",
+            headers={"Authorization": f"Bearer {self.access_token}",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise FreeeError(f"upload {path}: {e.code} {e.read().decode()[:400]}")
+
+    # ---------- business ----------
+    def resolve_company_id(self):
+        if self.company_id:
+            return self.company_id
+        data = self._call("GET", "/api/1/companies")
+        companies = data.get("companies", [])
+        if not companies:
+            raise FreeeError("no company found for this freee account")
+        self.company_id = companies[0]["id"]
+        if self.tokens_file and self.account_key:
+            tokens = {}
+            if self.tokens_file.exists():
+                tokens = json.loads(self.tokens_file.read_text())
+            tokens.setdefault(self.account_key, {})["company_id"] = self.company_id
+            self.tokens_file.write_text(
+                json.dumps(tokens, ensure_ascii=False, indent=2))
+        return self.company_id
+
+    def _pick_account_item(self, company_id):
+        data = self._call("GET", "/api/1/account_items",
+                          params={"company_id": company_id})
+        items = data.get("account_items", [])
+        for it in items:
+            if it.get("name") == DEFAULT_ACCOUNT_NAME:
+                return it["id"]
+        for it in items:  # fallback: any expense-ish item
+            if it.get("name") in ("雑費", "支払手数料", "旅費交通費"):
+                return it["id"]
+        if items:
+            return items[0]["id"]
+        raise FreeeError("no account items found")
+
+    def _pick_tax_code(self, company_id):
+        data = self._call("GET", "/api/1/taxes/companies",
+                          params={"company_id": company_id})
+        taxes = data.get("taxes", [])
+        for t in taxes:
+            name = t.get("name_ja") or t.get("name") or ""
+            if "課税仕入" in name and "10%" in name:
+                return t["code"]
+        for t in taxes:
+            if t.get("code") is not None:
+                return t["code"]
+        return None
+
+    def register_expense(self, info: dict, image_path: str) -> dict:
+        amount = info.get("amount")
+        if not amount:
+            raise FreeeError("金額が読み取れなかったため、取引を登録できませんでした")
+        if not self.access_token:
+            self._refresh()
+        company_id = self.resolve_company_id()
+
+        receipt_id = None
+        if image_path and Path(image_path).exists():
+            up = self._upload("/api/1/receipts", image_path, company_id)
+            receipt_id = (up.get("receipt") or {}).get("id")
+        account_item_id = self._pick_account_item(company_id)
+        tax_code = self._pick_tax_code(company_id)
+        detail = {
+            "account_item_id": account_item_id,
+            "amount": amount,
+            "description": info.get("description") or "",
+        }
+        if tax_code is not None:
+            detail["tax_code"] = tax_code
+        if receipt_id:
+            detail["receipt_ids"] = [receipt_id]
+        payload = {
+            "company_id": company_id,
+            "type": "expense",
+            "issue_date": info.get("date") or _today(),
+            "details": [detail],
+        }
+        partner = info.get("partner")
+        if partner:
+            payload["partner_name"] = partner
+        data = self._call("POST", "/api/1/deals", payload=payload)
+        return data.get("deal") or data
+
+
+def _today() -> str:
+    import datetime
+    return datetime.date.today().isoformat()
