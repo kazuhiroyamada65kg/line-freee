@@ -5,9 +5,11 @@ Flow:
   1. User sends a receipt photo to the LINE official account.
   2. Bot downloads the image, extracts date/amount/partner/description.
   3. Bot replies with the extraction summary and asks: 1 = personal, 2 = corporate.
-  4. User replies 1 or 2.
+  4. User replies 1 or 2, then chooses a payment method
+     (1 = cash, 2 = card, 3 = bank, 4 = e-money, 5 = unpaid).
   5. Bot uploads the receipt to that freee account's file box and creates an
-     expense deal with the receipt attached, then replies with the result.
+     expense deal (with payment from the matching walletable) with the
+     receipt attached, then replies with the result.
 
 Stdlib only. Configuration via environment variables (see README.md).
 State is kept in data/state.json; images in data/receipts/.
@@ -57,6 +59,26 @@ CHANNEL_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 # account key -> label shown to the user
 ACCOUNTS = {"1": "personal", "2": "corporate"}
 LABELS = {"personal": "個人", "corporate": "法人"}
+
+# payment choice -> (key passed to freee_client, label shown to the user)
+PAYMENTS = {
+    "1": ("cash", "現金"),
+    "2": ("card", "カード"),
+    "3": ("bank", "銀行口座"),
+    "4": ("emoney", "電子マネー"),
+    "5": ("unpaid", "未払い"),
+}
+PAYMENT_ALIASES = {
+    "現金": "1", "カード": "2", "クレジットカード": "2", "クレカ": "2",
+    "銀行": "3", "銀行口座": "3", "口座": "3", "振込": "3",
+    "電子マネー": "4", "paypay": "4", "PayPay": "4", "suica": "4",
+    "未払い": "5", "未払": "5",
+}
+PAYMENT_PROMPT = (
+    "支払い方法はどれですか？\n"
+    "1：現金\n2：カード\n3：銀行口座\n4：電子マネー\n5：未払い\n"
+    "（数字で返信してください）"
+)
 
 
 def load_state() -> dict:
@@ -139,7 +161,8 @@ def handle_image(event: dict) -> None:
 
     info = extract_receipt(image)
     state = load_state()
-    state[user_id] = {"image_path": str(path), "info": info}
+    state[user_id] = {"image_path": str(path), "info": info,
+                      "stage": "account" if info.get("amount") else "amount"}
     save_state(state)
 
     summary = (
@@ -156,47 +179,80 @@ def handle_image(event: dict) -> None:
     line_reply(reply_token, summary)
 
 
+def _register(reply_token, user_id, state, pending):
+    account_key = pending["account"]
+    label = LABELS[account_key]
+    payment_key, payment_label = PAYMENTS[pending["payment"]]
+    info = pending["info"]
+    try:
+        client = freee_client_for(account_key)
+        deal = client.register_expense(
+            info=info, image_path=pending["image_path"],
+            payment_method=payment_key)
+    except FreeeError as e:
+        line_reply(reply_token, f"{label}のfreeeへの登録に失敗しました。\n{e}")
+        return
+    except Exception as e:  # noqa: BLE001
+        line_reply(reply_token, f"{label}のfreeeへの登録でエラーが発生しました。\n{e}")
+        return
+    wallet = deal.get("_payment_walletable_name")
+    payment_note = f"（{wallet}）" if wallet else (
+        "（支払い口座が見つからず未払いで登録）"
+        if payment_key != "unpaid" else "")
+    line_reply(
+        reply_token,
+        f"{label}のfreeeに登録しました。\n"
+        f"取引ID: {deal.get('id')}\n"
+        f"支払い方法: {payment_label}{payment_note}\n"
+        f"日付: {info.get('date') or '不明'} / "
+        f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}")
+    state.pop(user_id, None)
+    save_state(state)
+
+
 def handle_text(event: dict) -> None:
     user_id = event["source"]["userId"]
     text = (event["message"].get("text") or "").strip()
     reply_token = event["replyToken"]
     state = load_state()
     pending = state.get(user_id)
+    if pending:
+        # infer stage for state saved by older versions
+        pending.setdefault(
+            "stage", "account" if pending["info"].get("amount") else "amount")
 
     amount_text = text.replace("¥", "").replace("￥", "").replace(",", "").replace("円", "").strip()
-    if pending and not pending["info"].get("amount") and amount_text.isdigit() and int(amount_text) > 2:
+    if pending and pending["stage"] == "amount" \
+            and amount_text.isdigit() and int(amount_text) > 2:
         pending["info"]["amount"] = int(amount_text)
+        pending["stage"] = "account"
         state[user_id] = pending
         save_state(state)
         line_reply(reply_token,
                    f"金額 ¥{int(amount_text):,} で受け付けました。\n"
                    "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）")
-    elif text in ACCOUNTS and pending and not pending["info"].get("amount"):
+    elif pending and pending["stage"] == "amount":
         line_reply(reply_token,
                    "先に合計金額を数字で返信してください（例：1280）")
-    elif text in ACCOUNTS and pending:
-        account_key = ACCOUNTS[text]
-        label = LABELS[account_key]
-        info = pending["info"]
-        image_path = pending["image_path"]
-        try:
-            client = freee_client_for(account_key)
-            deal = client.register_expense(
-                info=info, image_path=image_path)
-            line_reply(
-                reply_token,
-                f"{label}のfreeeに登録しました。\n"
-                f"取引ID: {deal.get('id')}\n"
-                f"日付: {info.get('date') or '不明'} / "
-                f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}")
-        except FreeeError as e:
-            line_reply(reply_token, f"{label}のfreeeへの登録に失敗しました。\n{e}")
-            return
-        except Exception as e:  # noqa: BLE001
-            line_reply(reply_token, f"{label}のfreeeへの登録でエラーが発生しました。\n{e}")
-            return
-        state.pop(user_id, None)
+    elif pending and pending["stage"] == "account" and text in ACCOUNTS:
+        pending["account"] = ACCOUNTS[text]
+        pending["stage"] = "payment"
+        state[user_id] = pending
         save_state(state)
+        line_reply(reply_token,
+                   f"{LABELS[pending['account']]}ですね。\n" + PAYMENT_PROMPT)
+    elif pending and pending["stage"] == "account":
+        line_reply(reply_token,
+                   "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）")
+    elif pending and pending["stage"] == "payment":
+        choice = PAYMENT_ALIASES.get(text, text)
+        if choice in PAYMENTS:
+            pending["payment"] = choice
+            state[user_id] = pending
+            save_state(state)
+            _register(reply_token, user_id, state, pending)
+        else:
+            line_reply(reply_token, PAYMENT_PROMPT)
     elif text in ACCOUNTS:
         line_reply(reply_token, "先にレシートの写真を送ってください。")
     else:

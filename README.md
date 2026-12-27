@@ -1,8 +1,13 @@
 # LINE → freee レシート入力ボット
 
 LINE公式アカウントにレシート写真を送ると、内容を読み取り、
-「1：個人 / 2：法人」を確認してから、該当する freee アカウントに
-経費（取引＋領収書添付）を登録するボット。
+「1：個人 / 2：法人」と支払い方法
+「1：現金 / 2：カード / 3：銀行口座 / 4：電子マネー / 5：未払い」
+を確認してから、該当する freee アカウントに
+経費（取引＋領収書添付＋支払い口座）を登録するボット。
+支払い口座は freee の口座（walletable）から種別で自動選択する
+（現金=wallet、カード=credit_card、銀行=bank_account、
+電子マネーは名前一致、なければ現金。見つからなければ未払いで登録）。
 
 ## ファイル
 - `server.py` — LINE Webhook サーバー（標準ライブラリのみ）
@@ -17,6 +22,8 @@ LINE公式アカウントにレシート写真を送ると、内容を読み取�
 - `FREEE_CLIENT_ID`, `FREEE_CLIENT_SECRET`
 - `ANTHROPIC_API_KEY` または `OPENAI_API_KEY`（読み取り用、任意）
 - `FREEE_DEFAULT_ACCOUNT_NAME`（任意、既定: 消耗品費）
+- `FREEE_WALLETABLE_CASH` / `_CARD` / `_BANK` / `_EMONEY`
+  （任意、支払い口座を名前で指定したい場合）
 
 ## セットアップ手順
 1. LINE Developers で Messaging API チャネルを作成し、

@@ -157,7 +157,42 @@ class FreeeClient:
                 return t["code"]
         return None
 
-    def register_expense(self, info: dict, image_path: str) -> dict:
+    def _pick_walletable(self, company_id, payment_method):
+        """Return (walletable_id, name) for cash/card/bank/emoney, else None.
+
+        Env override per method: FREEE_WALLETABLE_CASH / _CARD / _BANK /
+        _EMONEY set to the exact walletable name to use.
+        """
+        if not payment_method or payment_method == "unpaid":
+            return None
+        data = self._call("GET", "/api/1/walletables",
+                          params={"company_id": company_id})
+        walletables = data.get("walletables", [])
+        override = os.environ.get(
+            f"FREEE_WALLETABLE_{payment_method.upper()}", "")
+        if override:
+            for w in walletables:
+                if w.get("name") == override:
+                    return w["id"], w.get("name")
+        type_map = {"cash": "wallet", "card": "credit_card",
+                    "bank": "bank_account"}
+        if payment_method == "emoney":
+            keywords = ("paypay", "suica", "pasmo", "電子マネー", "icoca",
+                        "nanaco", "waon", "edy", "楽天ペイ", "d払い")
+            for w in walletables:
+                if w.get("type") in ("bank_account", "credit_card"):
+                    continue
+                if any(k in (w.get("name") or "").lower() for k in keywords):
+                    return w["id"], w.get("name")
+            payment_method = "cash"  # fall back to cash wallet
+        want = type_map.get(payment_method)
+        for w in walletables:
+            if w.get("type") == want:
+                return w["id"], w.get("name")
+        return None
+
+    def register_expense(self, info: dict, image_path: str,
+                         payment_method: str = None) -> dict:
         amount = info.get("amount")
         if not amount:
             raise FreeeError("金額が読み取れなかったため、取引を登録できませんでした")
@@ -189,8 +224,18 @@ class FreeeClient:
         partner = info.get("partner")
         if partner:
             payload["partner_name"] = partner
+        walletable = self._pick_walletable(company_id, payment_method)
+        if walletable:
+            payload["payments"] = [{
+                "date": payload["issue_date"],
+                "from_walletable_id": walletable[0],
+                "amount": amount,
+            }]
         data = self._call("POST", "/api/1/deals", payload=payload)
-        return data.get("deal") or data
+        deal = data.get("deal") or data
+        if walletable:
+            deal["_payment_walletable_name"] = walletable[1]
+        return deal
 
 
 def _today() -> str:
