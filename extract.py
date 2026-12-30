@@ -7,7 +7,8 @@ Provider order:
   3. tesseract OCR on PATH (Japanese) - regex fallback for date/amount
 
 Returns dict: {"date": "YYYY-MM-DD"|None, "amount": int|None,
-               "partner": str|None, "description": str|None}
+               "partner": str|None, "description": str|None,
+               "account": 勘定科目名|None, "text": OCR全文}
 """
 import base64
 import json
@@ -25,9 +26,45 @@ PROMPT = (
 )
 
 
-def _result(date=None, amount=None, partner=None, description=None):
+# 勘定科目の判定ルール（キーワード -> 科目）。上から順に当てる。
+ACCOUNT_RULES = [
+    ("旅費交通費", ("タクシー", "電車", "バス", "高速", "駐車", "ガソリン",
+                    "給油", "ENEOS", "出光", "シェル", "航空", "新幹線", "ETC")),
+    ("通信費", ("携帯", "スマホ", "インターネット", "プロバイダ", "切手",
+                "郵便", "ゆうパック", "宅急便", "ヤマト", "佐川")),
+    ("新聞図書費", ("書店", "本屋", "Amazon Kindle", "kindle", "新聞", "雑誌")),
+    ("会議費", ("カフェ", "コーヒー", "喫茶", "スターバックス", "ドトール")),
+    ("交際費", ("居酒屋", "レストラン", "飲食", "寿司", "焼肉", "ラーメン",
+                "食堂", "弁当", "スーパー", "コンビニ", "セブン", "ローソン",
+                "ファミリーマート")),
+    ("消耗品費", ("文具", "事務", "ホームセンター", "ドラッグ", "薬局",
+                  "100円", "ダイソー", "ケーブル", "電池", "工具")),
+    ("支払手数料", ("手数料", "振込", "サブスク", "月額", "プラン")),
+    ("修繕費", ("修理", "修繕", "メンテナンス")),
+    ("地代家賃", ("家賃", "賃料", "駐車場代")),
+    ("水道光熱費", ("電気", "ガス", "水道", "電力")),
+    ("保険料", ("保険",)),
+    ("租税公課", ("税", "印紙", "自動車税")),
+]
+ACCOUNT_NAMES = [name for name, _ in ACCOUNT_RULES] + ["雑費", "外注工賃",
+    "広告宣伝費", "荷造運賃", "車両費", "福利厚生費", "研修費", "諸会費"]
+
+
+def classify(text):
+    """OCR全文から勘定科目を推定する。"""
+    if not text:
+        return None
+    for name, keywords in ACCOUNT_RULES:
+        if any(k in text for k in keywords):
+            return name
+    return None
+
+
+def _result(date=None, amount=None, partner=None, description=None,
+            account=None, text=None):
     return {"date": date, "amount": amount,
-            "partner": partner, "description": description}
+            "partner": partner, "description": description,
+            "account": account, "text": text}
 
 
 def _parse_json(text: str) -> dict:
@@ -41,7 +78,10 @@ def _parse_json(text: str) -> dict:
     amount = d.get("amount")
     if isinstance(amount, str):
         amount = int(re.sub(r"[^0-9]", "", amount) or 0) or None
-    return _result(d.get("date"), amount, d.get("partner"), d.get("description"))
+    desc = d.get("description")
+    partner = d.get("partner")
+    return _result(d.get("date"), amount, partner, desc,
+                   account=classify(" ".join(x for x in (partner, desc) if x)))
 
 
 def _anthropic(image: bytes) -> dict:
@@ -118,7 +158,24 @@ def _tesseract(image: bytes) -> dict:
             amounts += [int(n.replace(",", "")) for n in nums]
     if amounts:
         amount = max(amounts)
-    return _result(date, amount, None, None)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # 店名らしき行: 先頭付近で数字・記号だけではない行
+    partner = None
+    for ln in lines[:6]:
+        if len(ln) >= 2 and not re.fullmatch(r"[\d\s:/.\-¥￥,]+", ln):
+            partner = ln[:40]
+            break
+    # 品目らしき行: 金額を含む行を最大3つ
+    items = []
+    for ln in lines:
+        if re.search(r"\d{2,}", ln) and not any(
+                k in ln for k in ("合計", "お支払", "お釣", "預り", "税")):
+            items.append(ln[:40])
+        if len(items) >= 3:
+            break
+    description = " / ".join(items) if items else None
+    return _result(date, amount, partner, description,
+                   account=classify(text), text=text)
 
 
 def extract_receipt(image: bytes) -> dict:

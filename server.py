@@ -172,7 +172,8 @@ def handle_image(event: dict) -> None:
         f"日付: {info.get('date') or '不明'}\n"
         f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}\n"
         f"支払先: {info.get('partner') or '不明'}\n"
-        f"内容: {info.get('description') or '不明'}\n\n"
+        f"内容: {info.get('description') or '不明'}\n"
+        f"仕分け: {info.get('account') or '未判定（消耗品費）'}\n\n"
     )
     if info.get("amount"):
         summary += "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）"
@@ -206,6 +207,7 @@ def _register(reply_token, user_id, state, pending):
         f"{label}のfreeeに登録しました。\n"
         f"取引ID: {deal.get('id')}\n"
         f"支払い方法: {payment_label}{payment_note}\n"
+        f"仕分け: {info.get('account') or '消耗品費'}\n"
         f"日付: {info.get('date') or '不明'} / "
         f"金額: {('¥' + format(info['amount'], ',')) if info.get('amount') else '不明'}")
     state.pop(user_id, None)
@@ -236,6 +238,15 @@ def handle_text(event: dict) -> None:
     elif pending and pending["stage"] == "amount":
         line_reply(reply_token,
                    "先に合計金額を数字で返信してください（例：1280）")
+    elif pending and pending["stage"] == "account" and text not in ACCOUNTS \
+            and len(text) <= 12 and text.endswith(("費", "料", "賃", "税", "課")):
+        # 勘定科目名を直接返信したら仕分けを上書き
+        pending["info"]["account"] = text
+        state[user_id] = pending
+        save_state(state)
+        line_reply(reply_token,
+                   f"仕分けを「{text}」にしました。\n"
+                   "どちらのfreeeに入れますか？\n1：個人\n2：法人")
     elif pending and pending["stage"] == "account" and text in ACCOUNTS:
         pending["account"] = ACCOUNTS[text]
         pending["stage"] = "payment"

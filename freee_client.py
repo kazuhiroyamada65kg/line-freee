@@ -130,13 +130,16 @@ class FreeeClient:
                 json.dumps(tokens, ensure_ascii=False, indent=2))
         return self.company_id
 
-    def _pick_account_item(self, company_id):
+    def _pick_account_item(self, company_id, account_name=None):
         data = self._call("GET", "/api/1/account_items",
                           params={"company_id": company_id})
         items = data.get("account_items", [])
-        for it in items:
-            if it.get("name") == DEFAULT_ACCOUNT_NAME:
-                return it["id"]
+        for wanted in (account_name, DEFAULT_ACCOUNT_NAME):
+            if not wanted:
+                continue
+            for it in items:
+                if it.get("name") == wanted:
+                    return it["id"]
         for it in items:  # fallback: any expense-ish item
             if it.get("name") in ("雑費", "支払手数料", "旅費交通費"):
                 return it["id"]
@@ -204,7 +207,8 @@ class FreeeClient:
         if image_path and Path(image_path).exists():
             up = self._upload("/api/1/receipts", image_path, company_id)
             receipt_id = (up.get("receipt") or {}).get("id")
-        account_item_id = self._pick_account_item(company_id)
+        account_item_id = self._pick_account_item(
+            company_id, info.get("account"))
         tax_code = self._pick_tax_code(company_id)
         detail = {
             "account_item_id": account_item_id,
