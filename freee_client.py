@@ -185,7 +185,7 @@ class FreeeClient:
         if override:
             for w in walletables:
                 if w.get("name") == override:
-                    return w["id"], w.get("name")
+                    return w["id"], w.get("name"), w.get("type")
         type_map = {"cash": "wallet", "card": "credit_card",
                     "bank": "bank_account"}
         if payment_method == "emoney":
@@ -195,12 +195,12 @@ class FreeeClient:
                 if w.get("type") in ("bank_account", "credit_card"):
                     continue
                 if any(k in (w.get("name") or "").lower() for k in keywords):
-                    return w["id"], w.get("name")
+                    return w["id"], w.get("name"), w.get("type")
             payment_method = "cash"  # fall back to cash wallet
         want = type_map.get(payment_method)
         for w in walletables:
             if w.get("type") == want:
-                return w["id"], w.get("name")
+                return w["id"], w.get("name"), w.get("type")
         return None
 
     def register_expense(self, info: dict, image_path: str,
@@ -242,6 +242,7 @@ class FreeeClient:
             payload["payments"] = [{
                 "date": payload["issue_date"],
                 "from_walletable_id": walletable[0],
+                "from_walletable_type": walletable[2],
                 "amount": amount,
             }]
         data = self._call("POST", "/api/1/deals", payload=payload)
