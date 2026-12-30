@@ -136,8 +136,20 @@ def verify_signature(body: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature or "")
 
 
+def load_tokens() -> dict:
+    if TOKENS_FILE.exists():
+        return json.loads(TOKENS_FILE.read_text())
+    raw = os.environ.get("FREEE_TOKENS_JSON", "")
+    if raw:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
 def freee_client_for(account_key: str) -> FreeeClient:
-    tokens = json.loads(TOKENS_FILE.read_text()) if TOKENS_FILE.exists() else {}
+    tokens = load_tokens()
     entry = tokens.get(account_key)
     if not entry or "refresh_token" not in entry:
         raise FreeeError(f"freee account '{account_key}' is not authorized yet "
@@ -339,7 +351,7 @@ def exchange_code(account: str, code: str) -> None:
     req = urllib.request.Request(FREEE_TOKEN_URL, data=body, method="POST")
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read())
-    tokens = json.loads(TOKENS_FILE.read_text()) if TOKENS_FILE.exists() else {}
+    tokens = load_tokens()
     entry = tokens.get(account, {})
     entry["refresh_token"] = data["refresh_token"]
     tokens[account] = entry
@@ -386,6 +398,13 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         if parsed.path == "/health":
             self._send(200, "ok")
+        elif parsed.path == "/setup/tokens":
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+            else:
+                self._send(200, json.dumps(load_tokens()),
+                           "application/json")
         elif parsed.path.startswith("/auth/"):
             account = parsed.path[len("/auth/"):]
             key = (query.get("key") or [""])[0]
