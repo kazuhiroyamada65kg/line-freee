@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import uuid
+import time
 from pathlib import Path
 
 API = "https://api.freee.co.jp"
@@ -27,17 +28,21 @@ class FreeeError(Exception):
 
 class FreeeClient:
     def __init__(self, client_id, client_secret, refresh_token,
-                 company_id=None, tokens_file=None, account_key=None):
+                 company_id=None, tokens_file=None, account_key=None,
+                 access_token=None, expires_at=0):
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
         self.company_id = company_id
         self.tokens_file = Path(tokens_file) if tokens_file else None
         self.account_key = account_key
-        self.access_token = None
+        self.access_token = access_token
+        self.expires_at = expires_at or 0
 
     # ---------- auth ----------
     def _refresh(self):
+        if self.access_token and self.expires_at > time.time() + 300:
+            return
         body = urllib.parse.urlencode({
             "grant_type": "refresh_token",
             "client_id": self.client_id,
@@ -53,8 +58,9 @@ class FreeeClient:
         except urllib.error.HTTPError as e:
             raise FreeeError(f"token refresh failed: {e.code} {e.read().decode()[:300]}")
         self.access_token = data["access_token"]
+        self.expires_at = time.time() + int(data.get("expires_in", 86400))
         new_refresh = data.get("refresh_token")
-        if new_refresh and new_refresh != self.refresh_token:
+        if new_refresh:
             self.refresh_token = new_refresh
             self._persist_refresh_token(new_refresh)
 
@@ -64,7 +70,10 @@ class FreeeClient:
         tokens = {}
         if self.tokens_file.exists():
             tokens = json.loads(self.tokens_file.read_text())
-        tokens.setdefault(self.account_key, {})["refresh_token"] = new_refresh
+        entry = tokens.setdefault(self.account_key, {})
+        entry["refresh_token"] = new_refresh
+        entry["access_token"] = self.access_token
+        entry["expires_at"] = self.expires_at
         self.tokens_file.write_text(
             json.dumps(tokens, ensure_ascii=False, indent=2))
 

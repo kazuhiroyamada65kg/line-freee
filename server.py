@@ -162,6 +162,8 @@ def freee_client_for(account_key: str) -> FreeeClient:
         company_id=entry.get("company_id"),
         tokens_file=TOKENS_FILE,
         account_key=account_key,
+        access_token=entry.get("access_token"),
+        expires_at=entry.get("expires_at", 0),
     )
 
 
@@ -359,6 +361,9 @@ def exchange_code(account: str, code: str) -> None:
     tokens = load_tokens()
     entry = tokens.get(account, {})
     entry["refresh_token"] = data["refresh_token"]
+    entry["access_token"] = data.get("access_token")
+    import time as _t
+    entry["expires_at"] = _t.time() + int(data.get("expires_in", 86400))
     tokens[account] = entry
     TOKENS_FILE.parent.mkdir(parents=True, exist_ok=True)
     TOKENS_FILE.write_text(json.dumps(tokens, ensure_ascii=False, indent=2))
