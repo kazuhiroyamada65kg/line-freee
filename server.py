@@ -49,7 +49,7 @@ STATE_FILE = DATA / "state.json"
 TOKENS_FILE = Path(os.environ.get("TOKENS_FILE", BASE / "tokens.json"))
 
 sys.path.insert(0, str(BASE))
-from extract import extract_receipt          # noqa: E402
+from extract import extract_receipt, ACCOUNT_NAMES          # noqa: E402
 from freee_client import FreeeClient, FreeeError  # noqa: E402
 
 LINE_API = "https://api.line.me/v2/bot"
@@ -267,13 +267,17 @@ def handle_text(event: dict) -> None:
         save_state(state)
         line_reply(reply_token,
                    f"金額を ¥{int(amount_text):,} に直しました。合ってたら「ok」")
-    elif pending and pending["stage"] == "confirm":
-        # 科目名で仕分け上書き
+    elif pending and pending["stage"] == "confirm" and text in ACCOUNT_NAMES:
         pending["info"]["account"] = text
         state[user_id] = pending
         save_state(state)
         line_reply(reply_token,
                    f"仕分けを「{text}」にしました。合ってたら「ok」")
+    elif pending and pending["stage"] == "confirm":
+        line_reply(reply_token,
+                   "直す場合は金額を数字、仕分けは科目名"
+                   "（例：消耗品費、交際費、旅費交通費）で返信してください。\n"
+                   "合ってたら「ok」です。")
     elif pending and pending["stage"] == "account" and text not in ACCOUNTS \
             and len(text) <= 12 and text.endswith(("費", "料", "賃", "税", "課")):
         # 勘定科目名を直接返信したら仕分けを上書き

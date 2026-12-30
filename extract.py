@@ -135,33 +135,79 @@ def _openai(image: bytes) -> dict:
     return _parse_json(text)
 
 
-def _tesseract(image: bytes) -> dict:
-    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+def _preprocess(image: bytes):
+    """PillowでOCR向けに整えた画像バイト列のリストを返す。"""
+    try:
+        from PIL import Image, ImageOps, ImageFilter
+        import io
+        im = Image.open(io.BytesIO(image)).convert("L")
+        if im.width < 2000:
+            im = im.resize((im.width * 2, im.height * 2))
+        im = ImageOps.autocontrast(im)
+        sharp = im.filter(ImageFilter.SHARPEN)
+        thresh = sharp.point(lambda x: 255 if x > 160 else 0)
+        out = []
+        for variant in (sharp, thresh):
+            buf = io.BytesIO()
+            variant.save(buf, format="PNG")
+            out.append(buf.getvalue())
+        return out
+    except Exception:  # noqa: BLE001
+        return [image]
+
+
+def _ocr_once(image: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         f.write(image)
         path = f.name
     try:
         out = subprocess.run(
-            ["tesseract", path, "stdout", "-l", "jpn+eng"],
+            ["tesseract", path, "stdout", "-l", "jpn+eng", "--psm", "6"],
             capture_output=True, text=True, timeout=120)
-        text = out.stdout
+        return out.stdout
     finally:
         os.unlink(path)
+
+
+def _tesseract(image: bytes) -> dict:
+    texts = [_ocr_once(v) for v in _preprocess(image)]
+    text = "\n".join(texts)
     date = None
-    m = re.search(r"(20\d{2})[/年.\-](\d{1,2})[/月.\-](\d{1,2})", text)
+    m = re.search(r"(20\d{2})\s*[/年.\-]\s*(\d{1,2})\s*[/月.\-]\s*(\d{1,2})", text)
     if m:
         date = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
     amount = None
-    amounts = []
+    total_amounts, other_amounts = [], []
     for line in text.splitlines():
-        if any(k in line for k in ("合計", "お支払", "金額", "¥", "￥")):
-            nums = re.findall(r"[¥￥]?\s?(\d{1,3}(?:,\d{3})+|\d{3,})", line)
-            amounts += [int(n.replace(",", "")) for n in nums]
-    if amounts:
-        amount = max(amounts)
+        nums = [int(n.replace(",", "")) for n in
+                re.findall(r"[¥￥]\s?(\d{1,3}(?:,\d{3})+|\d{3,6})", line)]
+        nums = [n for n in nums if 10 <= n <= 999999]
+        if any(k in line for k in ("合計", "TOTAL", "お支払", "お買上", "金額")):
+            total_amounts += nums
+            # ¥なしでも合計行の数字を拾う
+            plain = [int(n.replace(",", "")) for n in
+                     re.findall(r"(\d{1,3}(?:,\d{3})+)", line)]
+            total_amounts += [n for n in plain if 10 <= n <= 999999]
+        else:
+            other_amounts += nums
+    if total_amounts:
+        amount = max(total_amounts)
+    elif other_amounts:
+        amount = max(other_amounts)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     # 店名らしき行: 先頭付近で数字・記号だけではない行
     partner = None
-    for ln in lines[:6]:
+    for store in ("ワークマン", "セブンイレブン", "セブン-イレブン", "ローソン",
+                  "ファミリーマート", "イオン", "マツモトキヨシ", "ウエルシア",
+                  "ドラッグストア", "ホームセンター", "カインズ", "コメリ",
+                  "ダイソー", "セリア", "ユニクロ", "無印良品", "ニトリ",
+                  "ヤマダデンキ", "ビックカメラ", "ヨドバシ", "エディオン",
+                  "ENEOS", "出光", "スターバックス", "ドトール", "マクドナルド",
+                  "すき家", "吉野家", "松屋", "ガスト", "サイゼリヤ"):
+        if store in text:
+            partner = store
+            break
+    for ln in lines[:6] if not partner else []:
         if len(ln) >= 2 and not re.fullmatch(r"[\d\s:/.\-¥￥,]+", ln):
             partner = ln[:40]
             break
