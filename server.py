@@ -164,7 +164,7 @@ def handle_image(event: dict) -> None:
     info = extract_receipt(image)
     state = load_state()
     state[user_id] = {"image_path": str(path), "info": info,
-                      "stage": "account" if info.get("amount") else "amount"}
+                      "stage": "confirm" if info.get("amount") else "amount"}
     save_state(state)
 
     summary = (
@@ -176,7 +176,9 @@ def handle_image(event: dict) -> None:
         f"仕分け: {info.get('account') or '未判定（消耗品費）'}\n\n"
     )
     if info.get("amount"):
-        summary += "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）"
+        summary += ("この文字起こしで合ってますか？\n"
+                    "OKなら「ok」、仕分けを直すなら科目名、"
+                    "金額を直すなら数字で返信してください。")
     else:
         summary += "金額が読み取れませんでした。合計金額を数字で返信してください（例：1280）"
     line_reply(reply_token, summary)
@@ -190,7 +192,7 @@ def _register(reply_token, user_id, state, pending):
     try:
         client = freee_client_for(account_key)
         deal = client.register_expense(
-            info=info, image_path=pending["image_path"],
+            info=info, image_path=None,
             payment_method=payment_key)
     except FreeeError as e:
         line_reply(reply_token, f"{label}のfreeeへの登録に失敗しました。\n{e}")
@@ -229,15 +231,37 @@ def handle_text(event: dict) -> None:
     if pending and pending["stage"] == "amount" \
             and amount_text.isdigit() and int(amount_text) > 2:
         pending["info"]["amount"] = int(amount_text)
-        pending["stage"] = "account"
+        pending["stage"] = "confirm"
         state[user_id] = pending
         save_state(state)
         line_reply(reply_token,
                    f"金額 ¥{int(amount_text):,} で受け付けました。\n"
-                   "どちらのfreeeに入れますか？\n1：個人\n2：法人\n（数字で返信してください）")
+                   f"仕分け: {pending['info'].get('account') or '未判定（消耗品費）'}\n"
+                   "合ってたら「ok」、仕分けを直すなら科目名で返信してください。")
     elif pending and pending["stage"] == "amount":
         line_reply(reply_token,
                    "先に合計金額を数字で返信してください（例：1280）")
+    elif pending and pending["stage"] == "confirm" and \
+            text.lower() in ("ok", "はい", "合ってる", "あってる"):
+        pending["stage"] = "account"
+        state[user_id] = pending
+        save_state(state)
+        line_reply(reply_token,
+                   "どちらのfreeeに入れますか？\n1：個人\n2：法人")
+    elif pending and pending["stage"] == "confirm" and amount_text.isdigit() \
+            and int(amount_text) > 2:
+        pending["info"]["amount"] = int(amount_text)
+        state[user_id] = pending
+        save_state(state)
+        line_reply(reply_token,
+                   f"金額を ¥{int(amount_text):,} に直しました。合ってたら「ok」")
+    elif pending and pending["stage"] == "confirm":
+        # 科目名で仕分け上書き
+        pending["info"]["account"] = text
+        state[user_id] = pending
+        save_state(state)
+        line_reply(reply_token,
+                   f"仕分けを「{text}」にしました。合ってたら「ok」")
     elif pending and pending["stage"] == "account" and text not in ACCOUNTS \
             and len(text) <= 12 and text.endswith(("費", "料", "賃", "税", "課")):
         # 勘定科目名を直接返信したら仕分けを上書き
