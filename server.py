@@ -431,6 +431,25 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, json.dumps(load_tokens()),
                            "application/json")
+        elif parsed.path == "/setup/walletables":
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+            else:
+                try:
+                    client = freee_client_for(
+                        (query.get("account") or ["corporate"])[0])
+                    client._refresh()
+                    cid = client._company_id()
+                    data = client._call("GET", "/api/1/walletables",
+                                        {"company_id": cid})
+                    names = [{"id": w.get("id"), "name": w.get("name"),
+                              "type": w.get("type")}
+                             for w in data.get("walletables", [])]
+                    self._send(200, json.dumps(names, ensure_ascii=False),
+                               "application/json")
+                except Exception as e:  # noqa: BLE001
+                    self._send(500, str(e))
         elif parsed.path.startswith("/auth/"):
             account = parsed.path[len("/auth/"):]
             key = (query.get("key") or [""])[0]
