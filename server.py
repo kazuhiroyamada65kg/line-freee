@@ -365,6 +365,28 @@ def exchange_code(account: str, code: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
+        if self.path.startswith("/setup/register"):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+                return
+            try:
+                req = json.loads(body)
+                client = freee_client_for(req["account"])
+                deal = client.register_expense(
+                    info=req["info"], image_path=None,
+                    payment_method=req.get("payment"))
+                self._send(200, json.dumps(
+                    {"id": deal.get("id"),
+                     "wallet": deal.get("_payment_walletable_name")}),
+                    "application/json")
+            except Exception as e:  # noqa: BLE001
+                self._send(500, str(e))
+            return
         if self.path != "/webhook":
             self.send_response(404)
             self.end_headers()
