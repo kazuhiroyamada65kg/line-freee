@@ -388,6 +388,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 self._send(500, str(e))
             return
+        if self.path.startswith("/setup/pay"):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+                return
+            try:
+                req = json.loads(body)
+                client = freee_client_for(req.get("account", "corporate"))
+                client._refresh()
+                cid = client.resolve_company_id()
+                data = client._call(
+                    "POST", f"/api/1/deals/{req['deal_id']}/payments", {
+                        "company_id": cid,
+                        "date": req["date"],
+                        "from_walletable_id": req["walletable_id"],
+                        "from_walletable_type": req.get(
+                            "walletable_type", "bank_account"),
+                        "amount": req["amount"],
+                    })
+                self._send(200, json.dumps(data)[:500],
+                           "application/json")
+            except Exception as e:  # noqa: BLE001
+                self._send(500, str(e))
+            return
         if self.path != "/webhook":
             self.send_response(404)
             self.end_headers()
