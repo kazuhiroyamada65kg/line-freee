@@ -20,6 +20,8 @@ import hmac
 import json
 import os
 import sys
+import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,10 +43,10 @@ def _load_dotenv() -> None:
 
 
 _load_dotenv()
-DATA = BASE / "data"
+DATA = Path(os.environ.get("DATA_DIR", BASE / "data"))
 RECEIPTS = DATA / "receipts"
 STATE_FILE = DATA / "state.json"
-TOKENS_FILE = BASE / "tokens.json"
+TOKENS_FILE = Path(os.environ.get("TOKENS_FILE", BASE / "tokens.json"))
 
 sys.path.insert(0, str(BASE))
 from extract import extract_receipt          # noqa: E402
@@ -260,6 +262,56 @@ def handle_text(event: dict) -> None:
                    "レシートの写真を送ると、freeeへの入力をお手伝いします。")
 
 
+
+FREEE_AUTH_URL = "https://accounts.secure.freee.co.jp/public_api/authorize"
+FREEE_TOKEN_URL = "https://accounts.secure.freee.co.jp/public_api/token"
+SETUP_TOKEN = os.environ.get("SETUP_TOKEN", "")
+REDIRECT_URI = os.environ.get(
+    "FREEE_REDIRECT_URI", "https://line-freee.onrender.com/callback")
+
+
+def _state_sig(account: str, ts: str) -> str:
+    key = (SETUP_TOKEN + os.environ.get("FREEE_CLIENT_SECRET", "")).encode()
+    return hmac.new(key, f"{account}.{ts}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def make_state(account: str) -> str:
+    ts = str(int(time.time()))
+    return f"{account}.{ts}.{_state_sig(account, ts)}"
+
+
+def parse_state(state: str):
+    """Return account key if state is signed and fresh (30 min), else None."""
+    parts = (state or "").split(".")
+    if len(parts) != 3 or parts[0] not in LABELS or not SETUP_TOKEN:
+        return None
+    account, ts, sig = parts
+    if not ts.isdigit() or abs(time.time() - int(ts)) > 1800:
+        return None
+    if not hmac.compare_digest(sig, _state_sig(account, ts)):
+        return None
+    return account
+
+
+def exchange_code(account: str, code: str) -> None:
+    body = urllib.parse.urlencode({
+        "grant_type": "authorization_code",
+        "client_id": os.environ["FREEE_CLIENT_ID"],
+        "client_secret": os.environ["FREEE_CLIENT_SECRET"],
+        "code": code,
+        "redirect_uri": REDIRECT_URI,
+    }).encode()
+    req = urllib.request.Request(FREEE_TOKEN_URL, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    tokens = json.loads(TOKENS_FILE.read_text()) if TOKENS_FILE.exists() else {}
+    entry = tokens.get(account, {})
+    entry["refresh_token"] = data["refresh_token"]
+    tokens[account] = entry
+    TOKENS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKENS_FILE.write_text(json.dumps(tokens, ensure_ascii=False, indent=2))
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if self.path != "/webhook":
@@ -288,14 +340,48 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             print(f"webhook error: {e}", file=sys.stderr, flush=True)
 
+    def _send(self, code, text, content_type="text/plain; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(text.encode())
+
     def do_GET(self):  # noqa: N802
-        if self.path == "/health":
-            self.send_response(200)
+        parsed = urllib.parse.urlparse(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/health":
+            self._send(200, "ok")
+        elif parsed.path.startswith("/auth/"):
+            account = parsed.path[len("/auth/"):]
+            key = (query.get("key") or [""])[0]
+            if account not in LABELS or not SETUP_TOKEN or \
+                    not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+                return
+            qs = urllib.parse.urlencode({
+                "client_id": os.environ.get("FREEE_CLIENT_ID", ""),
+                "redirect_uri": REDIRECT_URI,
+                "response_type": "code",
+                "state": make_state(account),
+            })
+            self.send_response(302)
+            self.send_header("Location", f"{FREEE_AUTH_URL}?{qs}")
             self.end_headers()
-            self.wfile.write(b"ok")
+        elif parsed.path == "/callback":
+            account = parse_state((query.get("state") or [""])[0])
+            code = (query.get("code") or [""])[0]
+            if not account or not code:
+                self._send(400, "認可情報が無効か期限切れです。もう一度 /auth から始めてください。")
+                return
+            try:
+                exchange_code(account, code)
+            except Exception as e:  # noqa: BLE001
+                print(f"callback error: {e}", file=sys.stderr, flush=True)
+                self._send(502, "freeeとの連携に失敗しました。もう一度 /auth から始めてください。")
+                return
+            self._send(200, f"{LABELS[account]}のfreeeと連携できました。この画面は閉じて大丈夫です。")
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send(404, "not found")
 
     def log_message(self, fmt, *args):  # quiet
         print(f"{self.address_string()} {fmt % args}", flush=True)

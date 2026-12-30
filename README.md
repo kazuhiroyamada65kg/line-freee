@@ -20,6 +20,8 @@ LINE公式アカウントにレシート写真を送ると、内容を読み取�
 ## 必要な環境変数
 - `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`
 - `FREEE_CLIENT_ID`, `FREEE_CLIENT_SECRET`
+- `FREEE_REDIRECT_URI`（freeeアプリ登録と一致させる）
+- `SETUP_TOKEN`（/auth 開始用の合言葉）
 - `ANTHROPIC_API_KEY` または `OPENAI_API_KEY`（読み取り用、任意）
 - `FREEE_DEFAULT_ACCOUNT_NAME`（任意、既定: 消耗品費）
 - `FREEE_WALLETABLE_CASH` / `_CARD` / `_BANK` / `_EMONEY`
@@ -29,11 +31,18 @@ LINE公式アカウントにレシート写真を送ると、内容を読み取�
 1. LINE Developers で Messaging API チャネルを作成し、
    チャネルシークレットとアクセストークンを発行
 2. freee 開発者ポータルでアプリを作成し、クライアントID/シークレットを取得
-3. `python3 freee_auth.py personal` → 表示URLを個人アカウントで認可 →
-   `python3 freee_auth.py personal <code>`。`corporate` も同様に実施
+3. サーバー起動後、ブラウザで `/auth/personal?key=<SETUP_TOKEN>` を開き、
+   個人アカウントで認可（`/callback` で自動保存）。`/auth/corporate?key=...`
+   も法人アカウントで同様に実施。SETUP_TOKEN は推測できない文字列を
+   環境変数に設定すること（未設定だと /auth は使えない）
 4. サーバーを起動し、公開HTTPSの /webhook を LINE の Webhook URL に設定
 
 ## 起動
 ```
 python3 server.py   # PORT 環境変数、既定 8080
 ```
+
+## 注意（Render無料枠）
+ファイルシステムは永続ではないため、再デプロイで `tokens.json`（freee連携）と
+会話状態が消える。消えたら `/auth/personal`・`/auth/corporate` から再連携する。
+永続ディスクを使う場合は `TOKENS_FILE` / `DATA_DIR` をそのマウント先に向ける。
