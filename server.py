@@ -440,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                     credit = client._pick_account_item(cid, req["credit"])
                     tax = client._pick_tax_code(cid)
                     data = client._call("POST", "/api/1/manual_journals", {
-                        "company_id": cid,
+                        "company_id": cid, "manual_journal": {
                         "issue_date": req["date"],
                         "details": [
                             {"entry_side": "debit",
@@ -453,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
                              "tax_code": 0,
                              "amount": req["amount"],
                              "description": req.get("description", "")},
-                        ]})
+                        ]}})
                 self._send(200, json.dumps(data)[:800],
                            "application/json")
             except Exception as e:  # noqa: BLE001
