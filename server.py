@@ -464,6 +464,22 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 self._send(500, str(e))
             return
+        if self.path.startswith("/inbox"):
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            DATA.mkdir(parents=True, exist_ok=True)
+            (DATA / "inbox-latest.jpg").write_bytes(body)
+            import time as _t
+            (DATA / "inbox-meta.json").write_text(json.dumps(
+                {"ts": _t.time(), "size": len(body)}))
+            self._send(200, "ok")
+            return
         if self.path != "/webhook":
             self.send_response(404)
             self.end_headers()
@@ -546,6 +562,25 @@ class Handler(BaseHTTPRequestHandler):
                                "application/json")
                 except Exception as e:  # noqa: BLE001
                     self._send(500, str(e))
+        elif parsed.path in ("/inbox/latest", "/inbox/meta"):
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+            elif parsed.path == "/inbox/meta":
+                f = DATA / "inbox-meta.json"
+                self._send(200, f.read_text() if f.exists() else "{}",
+                           "application/json")
+            else:
+                f = DATA / "inbox-latest.jpg"
+                if f.exists():
+                    data = f.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self._send(404, "empty")
         elif parsed.path.startswith("/auth/"):
             account = parsed.path[len("/auth/"):]
             key = (query.get("key") or [""])[0]
