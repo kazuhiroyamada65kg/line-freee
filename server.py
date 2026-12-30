@@ -137,15 +137,16 @@ def verify_signature(body: bytes, signature: str) -> bool:
 
 
 def load_tokens() -> dict:
-    if TOKENS_FILE.exists():
-        return json.loads(TOKENS_FILE.read_text())
+    merged = {}
     raw = os.environ.get("FREEE_TOKENS_JSON", "")
     if raw:
         try:
-            return json.loads(raw)
+            merged.update(json.loads(raw))
         except json.JSONDecodeError:
             pass
-    return {}
+    if TOKENS_FILE.exists():
+        merged.update(json.loads(TOKENS_FILE.read_text()))
+    return merged
 
 
 def freee_client_for(account_key: str) -> FreeeClient:
