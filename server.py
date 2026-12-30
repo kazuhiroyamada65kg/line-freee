@@ -53,7 +53,7 @@ from extract import extract_receipt          # noqa: E402
 from freee_client import FreeeClient, FreeeError  # noqa: E402
 
 LINE_API = "https://api.line.me/v2/bot"
-LINE_DATA_API = "https://data.line.me/v2/bot"
+LINE_DATA_API = "https://api-data.line.me/v2/bot"
 
 CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 CHANNEL_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
