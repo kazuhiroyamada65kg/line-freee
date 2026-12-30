@@ -148,7 +148,7 @@ class FreeeClient:
         raise FreeeError("no account items found")
 
     def _pick_tax_code(self, company_id):
-        data = self._call("GET", "/api/1/taxes/companies",
+        data = self._call("GET", f"/api/1/taxes/companies/{self.company_id}",
                           params={"company_id": company_id})
         taxes = data.get("taxes", [])
         for t in taxes:
