@@ -416,6 +416,49 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 self._send(500, str(e))
             return
+        if self.path.startswith("/setup/journal") or \
+                self.path.startswith("/setup/delete_deal"):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+                return
+            try:
+                req = json.loads(body)
+                client = freee_client_for(req.get("account", "corporate"))
+                client._refresh()
+                cid = client.resolve_company_id()
+                if self.path.startswith("/setup/delete_deal"):
+                    data = client._call(
+                        "DELETE", f"/api/1/deals/{req['deal_id']}",
+                        {"company_id": cid})
+                else:
+                    debit = client._pick_account_item(cid, req["debit"])
+                    credit = client._pick_account_item(cid, req["credit"])
+                    tax = client._pick_tax_code(cid)
+                    data = client._call("POST", "/api/1/manual_journals", {
+                        "company_id": cid,
+                        "issue_date": req["date"],
+                        "details": [
+                            {"entry_side": "debit",
+                             "account_item_id": debit,
+                             "tax_code": tax,
+                             "amount": req["amount"],
+                             "description": req.get("description", "")},
+                            {"entry_side": "credit",
+                             "account_item_id": credit,
+                             "tax_code": 0,
+                             "amount": req["amount"],
+                             "description": req.get("description", "")},
+                        ]})
+                self._send(200, json.dumps(data)[:800],
+                           "application/json")
+            except Exception as e:  # noqa: BLE001
+                self._send(500, str(e))
+            return
         if self.path != "/webhook":
             self.send_response(404)
             self.end_headers()
