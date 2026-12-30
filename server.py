@@ -440,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                     client = freee_client_for(
                         (query.get("account") or ["corporate"])[0])
                     client._refresh()
-                    cid = client._company_id()
+                    cid = client.resolve_company_id()
                     data = client._call("GET", "/api/1/walletables",
                                         {"company_id": cid})
                     names = [{"id": w.get("id"), "name": w.get("name"),
