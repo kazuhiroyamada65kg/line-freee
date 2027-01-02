@@ -29,7 +29,7 @@ class FreeeError(Exception):
 class FreeeClient:
     def __init__(self, client_id, client_secret, refresh_token,
                  company_id=None, tokens_file=None, account_key=None,
-                 access_token=None, expires_at=0):
+                 access_token=None, expires_at=0, persist_callback=None):
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
@@ -38,6 +38,7 @@ class FreeeClient:
         self.account_key = account_key
         self.access_token = access_token
         self.expires_at = expires_at or 0
+        self.persist_callback = persist_callback
 
     # ---------- auth ----------
     def _refresh(self):
@@ -65,21 +66,26 @@ class FreeeClient:
             self._persist_refresh_token(new_refresh)
 
     def _persist_refresh_token(self, new_refresh):
-        if not (self.tokens_file and self.account_key):
+        if not self.account_key:
             return
         tokens = {}
-        if self.tokens_file.exists():
+        if self.tokens_file and self.tokens_file.exists():
             tokens = json.loads(self.tokens_file.read_text())
         entry = tokens.setdefault(self.account_key, {})
         entry["refresh_token"] = new_refresh
         entry["access_token"] = self.access_token
         entry["expires_at"] = self.expires_at
-        self.tokens_file.write_text(
-            json.dumps(tokens, ensure_ascii=False, indent=2))
+        if self.company_id:
+            entry["company_id"] = self.company_id
+        if self.persist_callback:
+            self.persist_callback(tokens)
+        elif self.tokens_file:
+            self.tokens_file.write_text(
+                json.dumps(tokens, ensure_ascii=False, indent=2))
 
     # ---------- http ----------
     def _call(self, method, path, params=None, payload=None):
-        if not self.access_token:
+        if not self.access_token or self.expires_at <= time.time() + 300:
             self._refresh()
         url = API + path
         if params:
@@ -130,13 +136,8 @@ class FreeeClient:
         if not companies:
             raise FreeeError("no company found for this freee account")
         self.company_id = companies[0]["id"]
-        if self.tokens_file and self.account_key:
-            tokens = {}
-            if self.tokens_file.exists():
-                tokens = json.loads(self.tokens_file.read_text())
-            tokens.setdefault(self.account_key, {})["company_id"] = self.company_id
-            self.tokens_file.write_text(
-                json.dumps(tokens, ensure_ascii=False, indent=2))
+        if self.account_key and self.refresh_token:
+            self._persist_refresh_token(self.refresh_token)
         return self.company_id
 
     def _pick_account_item(self, company_id, account_name=None):
@@ -208,7 +209,7 @@ class FreeeClient:
         amount = info.get("amount")
         if not amount:
             raise FreeeError("金額が読み取れなかったため、取引を登録できませんでした")
-        if not self.access_token:
+        if not self.access_token or self.expires_at <= time.time() + 300:
             self._refresh()
         company_id = self.resolve_company_id()
 

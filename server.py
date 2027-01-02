@@ -51,6 +51,7 @@ TOKENS_FILE = Path(os.environ.get("TOKENS_FILE", BASE / "tokens.json"))
 sys.path.insert(0, str(BASE))
 from extract import extract_receipt, ACCOUNT_NAMES          # noqa: E402
 from freee_client import FreeeClient, FreeeError  # noqa: E402
+from token_store import load_tokens as _load_tokens, save_tokens, persistence_mode  # noqa: E402
 
 LINE_API = "https://api.line.me/v2/bot"
 LINE_DATA_API = "https://api-data.line.me/v2/bot"
@@ -137,16 +138,11 @@ def verify_signature(body: bytes, signature: str) -> bool:
 
 
 def load_tokens() -> dict:
-    merged = {}
-    raw = os.environ.get("FREEE_TOKENS_JSON", "")
-    if raw:
-        try:
-            merged.update(json.loads(raw))
-        except json.JSONDecodeError:
-            pass
-    if TOKENS_FILE.exists():
-        merged.update(json.loads(TOKENS_FILE.read_text()))
-    return merged
+    return _load_tokens(TOKENS_FILE)
+
+
+def persist_tokens(tokens: dict) -> str:
+    return save_tokens(tokens, TOKENS_FILE)
 
 
 def freee_client_for(account_key: str) -> FreeeClient:
@@ -164,6 +160,7 @@ def freee_client_for(account_key: str) -> FreeeClient:
         account_key=account_key,
         access_token=entry.get("access_token"),
         expires_at=entry.get("expires_at", 0),
+        persist_callback=persist_tokens,
     )
 
 
@@ -365,8 +362,7 @@ def exchange_code(account: str, code: str) -> None:
     import time as _t
     entry["expires_at"] = _t.time() + int(data.get("expires_in", 86400))
     tokens[account] = entry
-    TOKENS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKENS_FILE.write_text(json.dumps(tokens, ensure_ascii=False, indent=2))
+    persist_tokens(tokens)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -524,6 +520,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, json.dumps(load_tokens()),
                            "application/json")
+        elif parsed.path == "/setup/token-status":
+            key = (query.get("key") or [""])[0]
+            if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):
+                self._send(403, "forbidden")
+            else:
+                toks = load_tokens()
+                self._send(200, json.dumps({
+                    "persistence": persistence_mode(),
+                    "accounts": {k: {"has_refresh_token": bool(v.get("refresh_token")),
+                                     "expires_at": v.get("expires_at")}
+                                 for k, v in toks.items()},
+                }), "application/json")
         elif parsed.path == "/setup/walletables":
             key = (query.get("key") or [""])[0]
             if not SETUP_TOKEN or not hmac.compare_digest(key, SETUP_TOKEN):

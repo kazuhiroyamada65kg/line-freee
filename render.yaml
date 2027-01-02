@@ -20,3 +20,12 @@ services:
       # 読み取りは無料OCR（tesseract）。有料APIを使う場合だけ設定
       - key: ANTHROPIC_API_KEY
         sync: false
+      # freeeトークン永続保存（どちらか一方を設定。Upstash推奨）
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false
